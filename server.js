@@ -1,88 +1,88 @@
-// Simple WebSocket server for testing
-// Run with: node server.js
-// Requires: npm install ws
-
 const WebSocket = require('ws');
-const wss = new WebSocket.Server({ port: process.env.PORT || 3000 });
 
-const rooms = new Map(); // roomCode -> Set of clients
+const ALLOWED_EVENTS = new Set(['play', 'pause', 'seek', 'timestamp']);
+const ROOM_CODE_PATTERN = /^[A-Za-z0-9_-]{3,32}$/;
+const MAX_MESSAGE_BYTES = 16 * 1024;
 
-console.log('WebSocket server running on ws://localhost:3000');
+function validateMessage(message) {
+  let data;
+  try {
+    data = JSON.parse(message.toString());
+  } catch {
+    return { error: 'Message must be valid JSON.' };
+  }
 
-wss.on('connection', (ws) => {
-  console.log('Client connected');
-  let currentRoom = null;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { error: 'Message must be a JSON object.' };
+  }
+  if (data.type === 'join') {
+    if (typeof data.roomCode !== 'string' || !ROOM_CODE_PATTERN.test(data.roomCode)) {
+      return { error: 'roomCode must be 3–32 letters, numbers, underscores, or hyphens.' };
+    }
+    return { value: { type: 'join', roomCode: data.roomCode } };
+  }
+  if (data.type === 'sync') {
+    if (!ALLOWED_EVENTS.has(data.event)) {
+      return { error: 'event must be play, pause, seek, or timestamp.' };
+    }
+    if (data.data !== undefined && (!data.data || typeof data.data !== 'object' || Array.isArray(data.data))) {
+      return { error: 'data must be a JSON object when supplied.' };
+    }
+    return { value: { type: 'sync', event: data.event, data: data.data ?? {} } };
+  }
+  return { error: 'type must be join or sync.' };
+}
 
-  ws.on('message', (message) => {
-    try {
-      const data = JSON.parse(message);
-      console.log('Received:', data);
+function createServer(options = {}) {
+  const wss = new WebSocket.Server({ ...options, maxPayload: MAX_MESSAGE_BYTES });
+  const rooms = new Map();
 
+  wss.on('connection', (socket) => {
+    let currentRoom = null;
+
+    const leaveRoom = () => {
+      if (!currentRoom) return;
+      const clients = rooms.get(currentRoom);
+      clients?.delete(socket);
+      if (clients?.size === 0) rooms.delete(currentRoom);
+      currentRoom = null;
+    };
+
+    socket.on('message', (rawMessage) => {
+      const result = validateMessage(rawMessage);
+      if (result.error) {
+        socket.send(JSON.stringify({ type: 'error', message: result.error }));
+        return;
+      }
+      const data = result.value;
       if (data.type === 'join') {
-        // Remove from old room if exists
-        if (currentRoom && rooms.has(currentRoom)) {
-          rooms.get(currentRoom).delete(ws);
-        }
-
-        // Join new room
+        leaveRoom();
         currentRoom = data.roomCode;
-        
-        if (!rooms.has(currentRoom)) {
-          rooms.set(currentRoom, new Set());
-        }
-        
-        rooms.get(currentRoom).add(ws);
-        console.log(`Client joined room: ${currentRoom} (${rooms.get(currentRoom).size} clients)`);
-        
-        ws.send(JSON.stringify({
-          type: 'joined',
-          roomCode: currentRoom
-        }));
+        if (!rooms.has(currentRoom)) rooms.set(currentRoom, new Set());
+        rooms.get(currentRoom).add(socket);
+        socket.send(JSON.stringify({ type: 'joined', roomCode: currentRoom }));
+        return;
       }
-
-      if (data.type === 'sync' && currentRoom) {
-        // Broadcast to all clients in room except sender
-        const roomClients = rooms.get(currentRoom);
-        
-        if (roomClients) {
-          let broadcastCount = 0;
-          
-          roomClients.forEach((client) => {
-            if (client !== ws && client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify({
-                type: 'sync',
-                event: data.event,
-                data: data.data
-              }));
-              broadcastCount++;
-            }
-          });
-          
-          console.log(`Broadcasting ${data.event} to ${broadcastCount} client(s) in room ${currentRoom}`);
-        }
+      if (!currentRoom) {
+        socket.send(JSON.stringify({ type: 'error', message: 'Join a room before sending sync events.' }));
+        return;
       }
-    } catch (err) {
-      console.error('Error processing message:', err);
-    }
-  });
-
-  ws.on('close', () => {
-    console.log('Client disconnected');
-    
-    // Remove from room
-    if (currentRoom && rooms.has(currentRoom)) {
-      rooms.get(currentRoom).delete(ws);
-      
-      if (rooms.get(currentRoom).size === 0) {
-        rooms.delete(currentRoom);
-        console.log(`Room ${currentRoom} is now empty and deleted`);
-      } else {
-        console.log(`Room ${currentRoom} now has ${rooms.get(currentRoom).size} client(s)`);
+      const payload = JSON.stringify(data);
+      for (const client of rooms.get(currentRoom) ?? []) {
+        if (client !== socket && client.readyState === WebSocket.OPEN) client.send(payload);
       }
-    }
-  });
+    });
 
-  ws.on('error', (error) => {
-    console.error('WebSocket error:', error);
+    socket.on('close', leaveRoom);
+    socket.on('error', (error) => console.error('WebSocket connection error:', error.message));
   });
-});
+  return wss;
+}
+
+if (require.main === module) {
+  const port = Number(process.env.PORT) || 3000;
+  const server = createServer({ port });
+  server.on('listening', () => console.log(`WebSocket server listening on port ${port}`));
+}
+
+module.exports = { createServer, validateMessage };
